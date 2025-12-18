@@ -1,0 +1,603 @@
+# paketler
+library(tximport)
+library(DESeq2)
+
+# klasör
+quant_dir <- "/Users/lemannur/Downloads/drive-download-20251210T141932Z-1-001"
+
+# dosyalar
+files <- list.files(quant_dir, pattern="quant.genes.sf$", full.names=TRUE)
+
+# sample ID çıkar
+sample_ids <- sub("\\.quant.genes.sf$", "", basename(files))
+names(files) <- sample_ids
+
+# import (GEN level olduğu için txOut = TRUE)
+txi <- tximport(files, type="salmon", txOut=TRUE)
+
+# count matrisi
+counts <- txi$counts
+
+# sample bilgisi
+sample_info <- data.frame(
+  row.names = sample_ids,
+  group = c(
+    "RS","RS","RS",
+    "DS","DS","DS",
+    "RSU","RSU","RSU",
+    "DSU","DSU","DSU",
+    "DA","DA","DA",
+    "DAU","DAU","DAU"
+  )
+)
+
+# DESeq2 setup
+dds <- DESeqDataSetFromMatrix(
+  countData = round(counts),
+  colData = sample_info,
+  design = ~ group
+)
+
+# çalıştır
+dds <- DESeq(dds)
+
+# örnek karşılaştırma: ND ATF4 vs ND Scrambled
+res <- results(dds, contrast = c("group","DA","DS"))
+
+# ilk sonuçlar
+head(res)
+
+dim(counts)
+
+sig <- subset(res, padj < 0.05)
+nrow(sig)
+
+write.csv(
+  as.data.frame(res),
+  "DA_vs_DS_DESeq2_results.csv"
+)
+
+plot(res$log2FoldChange, -log10(res$padj), pch=16,
+     xlab="log2FC", ylab="-log10(padj)")
+
+
+###
+res_DSU <- results(dds, contrast = c("group","DSU","DS"))
+head(res_DSU)
+
+res_DA <- results(dds, contrast = c("group","DA","DS"))
+head(res_DA)
+
+res_DAU <- results(dds, contrast = c("group","DAU","DS"))
+head(res_DAU)
+
+sig_DSU <- subset(res_DSU, padj < 0.05)
+nrow(sig_DSU)
+sig_DA <- subset(res_DA, padj < 0.05)
+nrow(sig_DA)
+sig_DAU <- subset(res_DAU, padj < 0.05)
+nrow(sig_DAU)
+
+#sinerji
+# Ortak genler
+genes <- Reduce(intersect, list(
+  rownames(res_DA),
+  rownames(res_DSU),
+  rownames(res_DAU)
+))
+
+# Birleştir
+data_SYN <- data.frame(
+  Gene = genes,
+  ATF4 = res_DA[genes, "log2FoldChange"],     # DA vs DS
+  U0126 = res_DSU[genes, "log2FoldChange"],   # DSU vs DS
+  Combo = res_DAU[genes, "log2FoldChange"]   # DAU vs DS
+)
+
+threshold <- 0.4
+
+data_SYN$char <- ifelse(
+  abs(data_SYN$Combo - (data_SYN$ATF4 + data_SYN$U0126)) > threshold,
+  "synergy",
+  "additive"
+)
+
+data_SYN$up_down <- ifelse(
+  data_SYN$Combo > 0,
+  "up",
+  "down"
+)
+
+data_SYN$regul <- dplyr::case_when(
+  data_SYN$char == "synergy" & data_SYN$Combo > 0 ~ "increase",
+  data_SYN$char == "synergy" & data_SYN$Combo < 0 ~ "decrease",
+  data_SYN$char == "additive" & data_SYN$Combo > 0 ~ "increase",
+  data_SYN$char == "additive" & data_SYN$Combo < 0 ~ "decrease",
+  TRUE ~ NA_character_
+)
+
+table(data_SYN$char)
+table(data_SYN$up_down)
+table(data_SYN$regul)
+
+head(data_SYN)
+
+data_SYN$Gene[
+  data_SYN$regul == "increase" &
+    data_SYN$up_down == "down" &
+    data_SYN$char == "synergy"
+]
+
+
+
+# yukaridaki olmadi
+
+#yenisi
+# 1) Her karşılaştırmadan anlamlı gen adlarını al
+genes_DA  <- rownames(sig_DA)
+genes_DSU <- rownames(sig_DSU)
+genes_DAU <- rownames(sig_DAU)
+
+# 2) Unique gen listesi oluştur
+all_genes <- unique(c(genes_DA, genes_DSU, genes_DAU))
+
+length(all_genes)   # toplam unique gen sayısı
+
+# 3) Fonksiyon: gen yoksa 0 döndür
+get_fc <- function(res_obj, gene_list){
+  fc <- res_obj[gene_list, "log2FoldChange"]
+  fc[is.na(fc)] <- 0
+  return(fc)
+}
+
+# 4) 3 grubu doldur
+data_matrix <- data.frame(
+  Gene = all_genes,
+  ATF4 = get_fc(res_DA, all_genes),
+  U0126 = get_fc(res_DSU, all_genes),
+  Combo = get_fc(res_DAU, all_genes)
+)
+
+# 5) Kontrol
+head(data_matrix)
+
+library(dplyr)
+
+data_SYN <- data_matrix %>%
+  mutate(
+    
+    char = case_when(
+      
+      U0126 == 0 & (ATF4 > 0) & (ATF4 + 0.4 < Combo) ~ "positive synergy",
+      U0126 == 0 & (ATF4 > 0) & (ATF4 > Combo + 0.4) ~ "negative synergy",
+      
+      U0126 == 0 & (ATF4 < 0) & (ATF4 - 0.3 < Combo) ~ "positive synergy",
+      U0126 == 0 & (ATF4 < 0) & (ATF4 > Combo - 0.3) ~ "negative synergy",
+      
+      ATF4 == 0 & (U0126 > 0) & (U0126 + 0.4 < Combo) ~ "positive synergy",
+      ATF4 == 0 & (U0126 > 0) & (U0126 > Combo + 0.4) ~ "negative synergy",
+      
+      ATF4 == 0 & (U0126 < 0) & (U0126 - 0.3 < Combo) ~ "positive synergy",
+      ATF4 == 0 & (U0126 < 0) & (U0126 > Combo - 0.3) ~ "negative synergy",
+      
+      (ATF4 > 0) & (U0126 > 0) & ((ATF4 * U0126) + 0.4 < Combo) ~ "positive synergy",
+      (ATF4 > 0) & (U0126 > 0) & ((ATF4 * U0126) > (Combo + 0.4)) ~ "negative synergy",
+      
+      (ATF4 < 0) & (U0126 < 0) & (-(ATF4 * U0126) - 0.3 < Combo) ~ "positive synergy",
+      (ATF4 < 0) & (U0126 < 0) & (-(ATF4 * U0126) > (Combo - 0.3)) ~ "negative synergy",
+      
+      #
+      
+      (ATF4 > 0) & (U0126 < 0) & ((ATF4 * U0126) - 0.3 < Combo) ~ "positive synergy",
+      (ATF4 < 0) & (U0126 > 0) & ((ATF4 * U0126) - 0.3 > Combo) ~ "negative synergy",
+      
+      TRUE ~ "additive"
+    )
+  )
+
+#bunu kullaniyorum
+library(dplyr)
+
+threshold <- 0.4   # eşik: istersen değiştir
+
+data_SYN <- data_matrix %>%
+  mutate(
+    expected = ATF4 + U0126,
+    deviation = Combo - expected,
+    
+    char = case_when(
+      deviation >  threshold ~ "positive synergy",
+      deviation < -threshold ~ "negative synergy",
+      TRUE ~ "additive"
+    )
+  )
+
+pos_syn <- subset(data_SYN, char == "positive synergy")
+neg_syn <- subset(data_SYN, char == "negative synergy")
+additive <- subset(data_SYN, char == "additive")
+
+nrow(pos_syn)
+nrow(neg_syn)
+nrow(additive)
+
+data_SYN
+# Gene | ATF4 | U0126 | Combo | expected | deviation | char
+
+pos_syn <- subset(data_SYN, char == "positive synergy")
+neg_syn <- subset(data_SYN, char == "negative synergy")
+additive <- subset(data_SYN, char == "additive")
+
+nrow(pos_syn)
+nrow(neg_syn)
+nrow(additive)
+write.csv(pos_syn, "positive_synergy_genes.csv", row.names = FALSE)
+write.csv(neg_syn, "negative_synergy_genes.csv", row.names = FALSE)
+write.csv(additive, "additive_genes.csv", row.names = FALSE)
+
+# En güçlü pozitif sinerji
+head(pos_syn[order(-pos_syn$deviation), ])
+
+# En güçlü negatif sinerji
+head(neg_syn[order(neg_syn$deviation), ])
+
+library(pheatmap)
+
+hm_mat <- as.matrix(
+  data_SYN[, c("ATF4","U0126","Combo")]
+)
+rownames(hm_mat) <- data_SYN$Gene
+
+hm_syn <- hm_mat[data_SYN$char != "additive", ]
+
+pheatmap(
+  hm_syn,
+  scale="row",
+  show_rownames = FALSE
+)
+
+library(ggplot2)
+
+ggplot(data_SYN, aes(x = deviation, y = Combo, color = char)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  geom_vline(xintercept = c(-0.4, 0.4), linetype="dashed") +
+  labs(
+    x = "Synergy score  (Combo − (ATF4 + U0126))",
+    y = "Combination log2FC",
+    color = "Interaction"
+  ) +
+  theme_classic()
+topN <- 50
+
+top_syn <- data_SYN %>%
+  filter(char != "additive") %>%
+  arrange(desc(abs(deviation))) %>%
+  head(topN)
+
+hm_mat <- as.matrix(
+  top_syn[, c("ATF4","U0126","Combo")]
+)
+rownames(hm_mat) <- top_syn$Gene
+
+library(pheatmap)
+
+pheatmap(
+  hm_mat,
+  scale = "row",
+  clustering_method = "complete",
+  show_rownames = TRUE,
+  main = "Top synergistic genes (by deviation score)"
+)
+
+head(
+  pos_syn[order(-pos_syn$deviation), ],
+  10
+)
+
+#bir genin gruplar arasi dagilimini gormek icin
+plotCounts(dds, gene="ENSG00000285283", intgroup="group")
+
+plotCounts(dds, gene="ENSG00000285283", intgroup="group")
+
+counts(dds)["ENSG00000285283", ]
+
+df_DA  <- as.data.frame(res_DA)
+df_DSU <- as.data.frame(res_DSU)
+df_DAU <- as.data.frame(res_DAU)
+write.csv(df_DA,  "DESeq2_DA_vs_DS.csv")
+write.csv(df_DSU, "DESeq2_DSU_vs_DS.csv")
+write.csv(df_DAU, "DESeq2_DAU_vs_DS.csv")
+
+
+##### kendi bildigim versiyon
+
+##yeni gruplar
+DSU_p01 <- subset(res_DSU, padj < 0.01 & padj != 0)
+DA_p01  <- subset(res_DA,  padj < 0.01 & padj != 0)
+DAU_p01 <- subset(res_DAU, padj < 0.01 & padj != 0)
+
+nrow(DSU_p01)
+nrow(DA_p01)
+nrow(DAU_p01)
+
+# ORTAK GENLER (yalnızca güçlü anlamlılar üzerinden)
+genes <- Reduce(intersect, list(
+  rownames(DA_p01),
+  rownames(DSU_p01),
+  rownames(DAU_p01)
+))
+
+length(genes)   # kaç ortak anlamlı gen var
+
+# SİNERJİ MATRİSİ
+data_SYN <- data.frame(
+  Gene  = genes,
+  ATF4  = DA_p01 [genes, "log2FoldChange"],      # ND + ATF4 (DA vs DS)
+  U0126 = DSU_p01[genes, "log2FoldChange"],      # ND + U0126 (DSU vs DS)
+  Combo = DAU_p01[genes, "log2FoldChange"]       # ND + ATF4 + U0126
+)
+
+head(data_SYN)
+
+library(dplyr)
+
+threshold <- 0.4
+
+data_SYN <- data_SYN %>%
+  mutate(
+    expected = ATF4 + U0126,
+    deviation = Combo - expected,
+    char = case_when(
+      deviation >  threshold ~ "positive synergy",
+      deviation < -threshold ~ "negative synergy",
+      TRUE ~ "additive"
+    )
+  )
+
+table(data_SYN$char)
+
+library(ggplot2)
+
+ggplot(data_SYN, aes(x = deviation, y = Combo, color = char)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  geom_vline(xintercept = c(-0.4, 0.4), linetype="dashed") +
+  labs(
+    x = "Synergy score  (Combo − (ATF4 + U0126))",
+    y = "Combination effect (log2FC)",
+    color = "Interaction class",
+    title = "Gene-level synergy between ATF4 knockdown and U0126"
+  ) +
+  theme_classic()
+
+library(pheatmap)
+
+hm_all <- as.matrix(
+  data_SYN[data_SYN$char != "additive", c("ATF4","U0126","Combo")]
+)
+
+rownames(hm_all) <- data_SYN$Gene[data_SYN$char != "additive"]
+
+pheatmap(
+  hm_all,
+  scale = "row",
+  clustering_method = "complete",
+  show_rownames = FALSE,
+  main = "All synergistic genes"
+)
+
+library(dplyr)
+
+topN <- 50
+
+top_syn <- data_SYN %>%
+  filter(char != "additive") %>%
+  arrange(desc(abs(deviation))) %>%
+  head(topN)
+
+hm_top <- as.matrix(
+  top_syn[, c("ATF4","U0126","Combo")]
+)
+
+rownames(hm_top) <- top_syn$Gene
+
+pheatmap(
+  hm_top,
+  scale = "row",
+  clustering_method = "complete",
+  show_rownames = TRUE,
+  main = "Top 50 synergistic genes"
+)
+
+# Top 50 sinerjik genleri deviation'a göre almıştık:
+topN <- 50
+
+top_syn <- data_SYN %>%
+  filter(char != "additive") %>%
+  arrange(desc(abs(deviation))) %>%
+  head(topN)
+
+# LogFC değerlerini tablo olarak göster:
+top_syn[, c("Gene","ATF4","U0126","Combo","expected","deviation")]
+write.csv(data_SYN, "data_SYN.csv", row.names = FALSE)
+
+top50_genes <- top50$Gene
+top50_genes
+library(dplyr)
+
+top50 <- data_SYN %>%
+  filter(char != "additive") %>%
+  arrange(desc(abs(deviation))) %>%
+  head(50)
+top50[, c("Gene", "ATF4", "U0126", "Combo", "expected", "deviation")]
+top50_logfc <- top50[, c("Gene", "ATF4", "U0126", "Combo")]
+top50_logfc
+View(top50_logfc)
+
+
+
+library(dplyr)
+
+top100_pos <- data_SYN %>%
+  filter(char == "positive synergy", Combo > 0) %>%
+  arrange(desc(deviation)) %>%
+  head(100)
+
+top100_pos
+sum(data_SYN$char == "positive synergy" & data_SYN$Combo > 0)
+sum(data_SYN$char == "negative synergy" & data_SYN$Combo < 0)
+
+subset(data_SYN, char == "positive synergy" & deviation > 10)
+
+subset(
+  data_SYN,
+  char == "positive synergy" &
+    deviation > 10 &
+    abs(ATF4 - Combo) > 2
+)
+
+
+# ENSG IDs (in order)
+ensg_ids <- c(
+  "ENSG00000166535",
+  "ENSG00000131969",
+  "ENSG00000106541",
+  "ENSG00000163286",
+  "ENSG00000163283",
+  "ENSG00000158321",
+  "ENSG00000138696",
+  "ENSG00000123843",
+  "ENSG00000159228",
+  "ENSG00000055813",
+  "ENSG00000118971",
+  "ENSG00000105388",
+  "ENSG00000086548",
+  "ENSG00000164430",
+  "ENSG00000080007",
+  "ENSG00000134757",
+  "ENSG00000198758",
+  "ENSG00000113196",
+  "ENSG00000134240",
+  "ENSG00000268621",
+  "ENSG00000261780",
+  "ENSG00000263711",
+  "ENSG00000282564",
+  "ENSG00000248109",
+  "ENSG00000173702",
+  "ENSG00000106236",
+  "ENSG00000169851",
+  "ENSG00000124253",
+  "ENSG00000099256",
+  "ENSG00000134193",
+  "ENSG00000129465",
+  "ENSG00000129824",
+  "ENSG00000164265",
+  "ENSG00000146477",
+  "ENSG00000163071",
+  "ENSG00000164266",
+  "ENSG00000214510",
+  "ENSG00000172296",
+  "ENSG00000169908",
+  "ENSG00000151715",
+  "ENSG00000154646",
+  "ENSG00000292995",
+  "ENSG00000290418",
+  "ENSG00000204616",
+  "ENSG00000241635",
+  "ENSG00000167165",
+  "ENSG00000219665"
+)
+
+# Gene symbols (in the exact same order)
+gene_symbols <- c(
+  "A2ML1",
+  "ABHD12B",
+  "AGR2",
+  "ALPG",
+  "ALPP",
+  "AUTS2",
+  "BMPR1B",
+  "C4BPB",
+  "CBR1",
+  "CCDC85A",
+  "CCND2",
+  "CEACAM5",
+  "CEACAM6",
+  "CGAS",
+  "DDX43",
+  "DSG3",
+  "EPS8L3",
+  "HAND1",
+  "HMGCS2",
+  "IGFL2-AS1",
+  "LINC02582",
+  "LINC02864",
+  "LOC124904544",
+  "MARCOL",
+  "MUC13",
+  "NPTX2",
+  "PCDH7",
+  "PCK1",
+  "PRTFDC1",
+  "REG4",
+  "RIPK3",
+  "RPS4Y1",
+  "SCGB3A2",
+  "SLC22A3",
+  "SPATA18",
+  "SPINK1",
+  "SPINK13",
+  "SPTLC3",
+  "TM4SF1",
+  "TMEM45B",
+  "TMPRSS15",
+  "TPRXL",
+  "TPTEP1",
+  "TRIM31",
+  "UGT1A1",
+  "UGT1A6",
+  "ZNF433-AS1"
+)
+
+# Optional: create a mapping table
+gene_map <- data.frame(ENSG = ensg_ids, Symbol = gene_symbols, stringsAsFactors = FALSE)
+
+# quick checks
+stopifnot(length(ensg_ids) == length(gene_symbols))
+head(gene_map)
+
+gene_map <- data.frame(
+  ENSG = ensg_ids,
+  Symbol = gene_symbols,
+  stringsAsFactors = FALSE
+)
+
+library(dplyr)
+
+data_sub <- data_SYN %>%
+  inner_join(gene_map, by = c("Gene" = "ENSG"))
+hm_mat <- as.matrix(
+  data_sub[, c("ATF4", "U0126", "Combo")]
+)
+
+rownames(hm_mat) <- data_sub$Symbol
+library(pheatmap)
+
+pheatmap(
+  hm_mat,
+  scale = "row",
+  clustering_method = "complete",
+  show_rownames = TRUE,
+  fontsize_row = 10,
+  main = "ATF4–U0126 synergy genes"
+)
+
+pheatmap(
+  hm_mat,
+  scale = "row",
+  clustering_method = "complete",
+  show_rownames = TRUE,
+  fontsize_row = 6,   # 👈 gen isimlerini küçültür
+  fontsize_col = 10,  # sütunlar normal kalsın
+  main = "ATF4–U0126 synergy genes"
+)
+
+
